@@ -31,6 +31,7 @@ object Ic {
     const val ADD_TEXT = "M4,6h10M9,6v12M17,13v6M14,16h6"
     const val SPLIT = "M9,4H6v16h3M15,4h3v16h-3"
     const val TRASH = "M4,7h16M9,7V4h6v3M6,7l1,13h10l1,-13M10,11v6M14,11v6"
+    const val JOIN = "M3,8h7v8H3zM14,8h7v8h-7zM10,12h4"
     const val BACK2 = "M13,6l-6,6l6,6M19,6l-6,6l6,6"
 }
 
