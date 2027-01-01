@@ -15,7 +15,8 @@ class Track(
     val name: String,
     val detail: String,
     val rel: Int,
-    val bitmap: Boolean = false
+    val bitmap: Boolean = false,
+    val title: String = ""
 ) {
     val cues = ArrayList<Cue>()
     var loaded = kind == Kind.AUDIO
