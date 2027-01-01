@@ -10,13 +10,19 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
@@ -24,6 +30,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -40,7 +47,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fmtPill: TextView
     private lateinit var toolbarMain: LinearLayout
     private lateinit var toolbarCue: LinearLayout
+    private lateinit var cueScroll: HorizontalScrollView
+    private lateinit var undoBtn: ImageView
+    private lateinit var redoBtn: ImageView
     private val mainItems = ArrayList<View>()
+
+    private val undoStack = ArrayList<List<List<Cue>>>()
+    private val redoStack = ArrayList<List<List<Cue>>>()
+    private var dirty = false
+    private var editRef: Cue? = null
+    private var lastFind = ""
+    private var lastReplace = ""
 
     private var videoUri: Uri? = null
     private var videoName = ""
@@ -155,7 +172,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(8), dp(12), dp(8))
         }
         top.addView(iconButton(Ic.CLOSE) { onClose() })
-        top.addView(iconButton(Ic.SEARCH) { toast("খোঁজা Edit ধাপে আসছে") })
+        top.addView(iconButton(Ic.SEARCH) { findDialog() })
         top.addView(View(this), lp(0, 1, 1f))
         fmtPill = TextView(this).apply {
             textSize = 14f
@@ -247,12 +264,11 @@ class MainActivity : AppCompatActivity() {
         val right = LinearLayout(this).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
-        val undo = iconButton(Ic.UNDO, 40) { toast("আনডু Edit ধাপে আসছে") }
-        val redo = iconButton(Ic.REDO, 40) { toast("রিডু Edit ধাপে আসছে") }
-        undo.alpha = 0.35f
-        redo.alpha = 0.35f
-        right.addView(undo)
-        right.addView(redo)
+        undoBtn = iconButton(Ic.UNDO, 40) { undo() }
+        redoBtn = iconButton(Ic.REDO, 40) { redo() }
+        right.addView(undoBtn)
+        right.addView(redoBtn)
+        updateUndoButtons()
         ctrl.addView(left, lp(0, WRAP, 1f))
         ctrl.addView(center, lp(0, WRAP, 1f))
         ctrl.addView(right, lp(0, WRAP, 1f))
@@ -264,6 +280,12 @@ class MainActivity : AppCompatActivity() {
             onSeek = { ms -> userSeek(ms) }
             onSelect = { ti, ci -> onCueSelected(ti, ci) }
             onLabelTap = { ti -> onLabelTapped(ti) }
+            onEditBegin = {
+                pushUndo()
+                editRef = tracks.getOrNull(timeline.selTrack)?.cues?.getOrNull(timeline.selCue)
+            }
+            onEditEnd = { finishDragEdit() }
+            onCueDoubleTap = { ti, ci -> openEdit(ti, ci, false) }
         }
         root.addView(timeline, lp(MATCH, 0, 1f))
 
@@ -274,40 +296,51 @@ class MainActivity : AppCompatActivity() {
         val bar = FrameLayout(this).apply { setBackgroundColor(T.bg) }
         toolbarMain = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         addMain("Extract", Ic.EXTRACT) { exportDialog() }
-        addMain("Edit", Ic.EDIT) { soon("Edit") }
+        addMain("Edit", Ic.EDIT) { editMenu() }
         addMain("Change", Ic.CHANGE) { soon("Change") }
         addMain("Merge", Ic.MERGE) { soon("Merge") }
         addMain("Box", Ic.BOX) { showCapabilities() }
-        toolbarCue = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        toolbarCue = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        cueScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             visibility = View.GONE
+            addView(toolbarCue, FrameLayout.LayoutParams(WRAP, MATCH))
         }
-        toolbarCue.addView(toolItem("", Ic.BACK2, true) {
+        toolbarCue.addView(toolItem("", Ic.BACK2, true, true) {
             timeline.clearSelection()
             showCueToolbar(false)
         })
-        toolbarCue.addView(toolItem("Add text", Ic.ADD_TEXT, true) { soon("Add text") })
-        toolbarCue.addView(toolItem("Split", Ic.SPLIT, true) { soon("Split") })
-        toolbarCue.addView(toolItem("Style", null, true) { soon("Style") })
-        toolbarCue.addView(toolItem("Delete", Ic.TRASH, true) { soon("Delete") })
+        toolbarCue.addView(toolItem("Edit", Ic.EDIT, true, true) {
+            val sel = selectedCue()
+            if (sel != null) openEdit(timeline.selTrack, sel.second, false)
+        })
+        toolbarCue.addView(toolItem("Add text", Ic.ADD_TEXT, true, true) { addTextAtPlayhead() })
+        toolbarCue.addView(toolItem("Split", Ic.SPLIT, true, true) { splitSelected() })
+        toolbarCue.addView(toolItem("Join", Ic.JOIN, true, true) { joinSelected() })
+        toolbarCue.addView(toolItem("Style", null, true, true) { soon("Style") })
+        toolbarCue.addView(toolItem("Delete", Ic.TRASH, true, true) { deleteSelected() })
         bar.addView(toolbarMain, FrameLayout.LayoutParams(MATCH, dp(64)))
-        bar.addView(toolbarCue, FrameLayout.LayoutParams(MATCH, dp(64)))
+        bar.addView(cueScroll, FrameLayout.LayoutParams(MATCH, dp(64)))
         root.addView(bar, lp(MATCH, WRAP))
 
         return root
     }
 
     private fun addMain(label: String, path: String, onClick: () -> Unit) {
-        val v = toolItem(label, path, false, onClick)
+        val v = toolItem(label, path, false, false, onClick)
         mainItems.add(v)
         toolbarMain.addView(v)
     }
 
-    private fun toolItem(label: String, path: String?, alwaysOn: Boolean, onClick: () -> Unit): View {
+    private fun toolItem(label: String, path: String?, alwaysOn: Boolean, fixed: Boolean, onClick: () -> Unit): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            layoutParams = if (fixed) {
+                LinearLayout.LayoutParams(dp(78), ViewGroup.LayoutParams.MATCH_PARENT)
+            } else {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            }
             isClickable = true
             setOnClickListener {
                 if (alwaysOn || videoUri != null) onClick() else toast("আগে ভিডিও বাছুন")
@@ -348,7 +381,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showCueToolbar(on: Boolean) {
-        toolbarCue.visibility = if (on) View.VISIBLE else View.GONE
+        cueScroll.visibility = if (on) View.VISIBLE else View.GONE
         toolbarMain.visibility = if (on) View.GONE else View.VISIBLE
     }
 
@@ -418,6 +451,7 @@ class MainActivity : AppCompatActivity() {
         prepared = false
         overlayTrack = -1
         tracks = info.audio + info.subs
+        clearHistory()
 
         previewBox.layoutParams = previewBox.layoutParams.apply {
             height = previewHeight(info.width, info.height)
@@ -478,7 +512,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         AlertDialog.Builder(this)
-            .setMessage("এই ভিডিও বন্ধ করে নতুন করে শুরু করবেন?")
+            .setMessage(
+                if (dirty) "সেভ না করা পরিবর্তন আছে (Export করলে সেভ হয়)। তবুও বন্ধ করবেন?"
+                else "এই ভিডিও বন্ধ করে নতুন করে শুরু করবেন?"
+            )
             .setNegativeButton("না", null)
             .setPositiveButton("হ্যাঁ") { _, _ -> resetToEmpty() }
             .show()
@@ -493,6 +530,7 @@ class MainActivity : AppCompatActivity() {
         durationMs = 0L
         posMs = 0L
         tracks = emptyList()
+        clearHistory()
         prepared = false
         overlayTrack = -1
         previewBox.layoutParams = previewBox.layoutParams.apply { height = previewHeight(0, 0) }
@@ -608,6 +646,478 @@ class MainActivity : AppCompatActivity() {
             toast("ভিডিওর ওপর দেখানো হচ্ছে: " + t.name)
         } else {
             toast(t.name + " (অডিও ট্র্যাক)")
+        }
+    }
+
+    // ---------- আনডু / রিডু ----------
+
+    private fun snapshot(): List<List<Cue>> =
+        tracks.map { t -> t.cues.map { Cue(it.startMs, it.endMs, it.text) } }
+
+    private fun restore(s: List<List<Cue>>) {
+        for ((i, t) in tracks.withIndex()) {
+            val src = s.getOrNull(i) ?: continue
+            t.cues.clear()
+            for (c in src) t.cues.add(Cue(c.startMs, c.endMs, c.text))
+        }
+    }
+
+    private fun pushUndo() {
+        undoStack.add(snapshot())
+        if (undoStack.size > 60) undoStack.removeAt(0)
+        redoStack.clear()
+        dirty = true
+        updateUndoButtons()
+    }
+
+    private fun clearHistory() {
+        undoStack.clear()
+        redoStack.clear()
+        dirty = false
+        updateUndoButtons()
+    }
+
+    private fun updateUndoButtons() {
+        undoBtn.alpha = if (undoStack.isEmpty()) 0.35f else 1f
+        redoBtn.alpha = if (redoStack.isEmpty()) 0.35f else 1f
+    }
+
+    private fun afterHistoryChange() {
+        timeline.clearSelection()
+        showCueToolbar(false)
+        timeline.invalidate()
+        updateOverlay()
+        updateUndoButtons()
+    }
+
+    private fun undo() {
+        if (undoStack.isEmpty()) return
+        redoStack.add(snapshot())
+        restore(undoStack.removeAt(undoStack.size - 1))
+        afterHistoryChange()
+    }
+
+    private fun redo() {
+        if (redoStack.isEmpty()) return
+        undoStack.add(snapshot())
+        restore(redoStack.removeAt(redoStack.size - 1))
+        afterHistoryChange()
+    }
+
+    // নতুন বসানো ব্লকে Cancel দিলে সেটা মুছে ফেলা (রিডুতে ফিরবে না)
+    private fun cancelNew() {
+        if (undoStack.isNotEmpty()) restore(undoStack.removeAt(undoStack.size - 1))
+        redoStack.clear()
+        afterHistoryChange()
+    }
+
+    // ---------- সাবটাইটেল এডিট ----------
+
+    private fun selectedCue(): Pair<Track, Int>? {
+        val t = tracks.getOrNull(timeline.selTrack) ?: return null
+        val ci = timeline.selCue
+        if (ci < 0 || ci >= t.cues.size) return null
+        return Pair(t, ci)
+    }
+
+    // যে সাবটাইটেল ট্র্যাক এখন ভিডিওর ওপর দেখানো হচ্ছে (না থাকলে প্রথমটি), না থাকলে -1
+    private fun activeSubTrack(): Int {
+        if (overlayTrack in tracks.indices && tracks[overlayTrack].kind == Kind.SUB) return overlayTrack
+        return tracks.indexOfFirst { it.kind == Kind.SUB }
+    }
+
+    // আঙুল দিয়ে ব্লকের ধার টানা বা সরানো শেষ হলে
+    private fun finishDragEdit() {
+        val t = tracks.getOrNull(timeline.selTrack)
+        val ref = editRef
+        editRef = null
+        if (t != null && ref != null) {
+            t.cues.sortBy { it.startMs }
+            timeline.select(timeline.selTrack, t.cues.indexOf(ref))
+        }
+        timeline.invalidate()
+        updateOverlay()
+    }
+
+    private fun smallLabel(t: String): TextView = TextView(this).apply {
+        text = t
+        textSize = 12f
+        setTextColor(T.sub)
+        setPadding(0, dp(14), 0, dp(2))
+    }
+
+    // ঘণ্টা : মিনিট : সেকেন্ড . মিলিসেকেন্ড ঘর। দ্বিতীয় মান: লেখা সময় মিলিসেকেন্ডে পাওয়ার ফাংশন।
+    private fun timeRow(ms: Long): Pair<View, () -> Long> {
+        val v = ms.coerceAtLeast(0L)
+        fun field(init: String, len: Int, hintText: String): EditText = EditText(this).apply {
+            setText(init)
+            hint = hintText
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(len))
+            gravity = Gravity.CENTER
+            setSelectAllOnFocus(true)
+            setSingleLine(true)
+        }
+        fun sep(t: String): TextView = TextView(this).apply {
+            text = t
+            textSize = 18f
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        val fh = field(String.format(Locale.US, "%d", v / 3600000), 2, "hh")
+        val fm = field(String.format(Locale.US, "%02d", (v % 3600000) / 60000), 2, "mm")
+        val fs = field(String.format(Locale.US, "%02d", (v % 60000) / 1000), 2, "ss")
+        val fms = field(String.format(Locale.US, "%03d", v % 1000), 3, "ms")
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(fh, lp(0, WRAP, 1f))
+        row.addView(sep(":"))
+        row.addView(fm, lp(0, WRAP, 1f))
+        row.addView(sep(":"))
+        row.addView(fs, lp(0, WRAP, 1f))
+        row.addView(sep("."))
+        row.addView(fms, lp(0, WRAP, 1.3f))
+        val getter: () -> Long = {
+            (fh.text.toString().toLongOrNull() ?: 0L) * 3600000L +
+                (fm.text.toString().toLongOrNull() ?: 0L) * 60000L +
+                (fs.text.toString().toLongOrNull() ?: 0L) * 1000L +
+                (fms.text.toString().toLongOrNull() ?: 0L)
+        }
+        return Pair(row, getter)
+    }
+
+    private fun openEdit(ti: Int, ci: Int, isNew: Boolean) {
+        val t = tracks.getOrNull(ti) ?: return
+        val cue = t.cues.getOrNull(ci) ?: return
+        val et = EditText(this).apply {
+            setText(cue.text)
+            setSelection(cue.text.length)
+            hint = "সাবটাইটেলের লেখা"
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        val (startRow, getStart) = timeRow(cue.startMs)
+        val (endRow, getEnd) = timeRow(cue.endMs)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        box.addView(et, lp(MATCH, WRAP))
+        box.addView(smallLabel("Start"))
+        box.addView(startRow, lp(MATCH, WRAP))
+        box.addView(smallLabel("End"))
+        box.addView(endRow, lp(MATCH, WRAP))
+        val sv = ScrollView(this).apply { addView(box) }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (isNew) "নতুন সাবটাইটেল" else "Edit subtitle")
+            .setView(sv)
+            .setNegativeButton("Cancel") { _, _ -> if (isNew) cancelNew() }
+            .setPositiveButton("Save", null)
+            .create()
+        dlg.setOnCancelListener { if (isNew) cancelNew() }
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val text = et.text.toString().trim()
+                val s0 = getStart()
+                val e0 = getEnd()
+                if (text.isEmpty()) {
+                    toast("লেখা ফাঁকা রাখা যাবে না")
+                } else if (e0 <= s0) {
+                    toast("End সময় Start-এর পরে হতে হবে")
+                } else {
+                    if (!isNew) pushUndo()
+                    cue.text = text
+                    cue.startMs = s0
+                    cue.endMs = e0
+                    t.cues.sortBy { it.startMs }
+                    timeline.select(ti, t.cues.indexOf(cue))
+                    showCueToolbar(true)
+                    timeline.invalidate()
+                    updateOverlay()
+                    dlg.dismiss()
+                }
+            }
+        }
+        dlg.show()
+        dlg.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+        et.requestFocus()
+    }
+
+    private fun editMenu() {
+        val items = arrayOf("এই জায়গার সাবটাইটেল এডিট", "নতুন সাবটাইটেল যোগ", "খুঁজুন ও বদলান")
+        AlertDialog.Builder(this)
+            .setTitle("Edit")
+            .setItems(items) { _, i ->
+                when (i) {
+                    0 -> editAtPlayhead()
+                    1 -> addTextAtPlayhead()
+                    else -> findDialog()
+                }
+            }
+            .show()
+    }
+
+    private fun editAtPlayhead() {
+        val ti = activeSubTrack()
+        if (ti < 0) {
+            toast("কোনো সাবটাইটেল ট্র্যাক নেই, নতুন সাবটাইটেল যোগ করুন")
+            return
+        }
+        val t = tracks[ti]
+        val ci = t.cues.indexOfFirst { posMs >= it.startMs && posMs < it.endMs }
+        if (ci < 0) {
+            toast("এই জায়গায় কোনো সাবটাইটেল নেই")
+            return
+        }
+        timeline.select(ti, ci)
+        showCueToolbar(true)
+        openEdit(ti, ci, false)
+    }
+
+    // প্লেহেডের জায়গায় ২ সেকেন্ডের নতুন ব্লক। সাবটাইটেল ট্র্যাক না থাকলে নতুন ট্র্যাক বানায়।
+    private fun addTextAtPlayhead() {
+        if (videoUri == null) {
+            toast("আগে ভিডিও বাছুন")
+            return
+        }
+        var ti = timeline.selTrack
+        if (ti < 0 || ti >= tracks.size || tracks[ti].kind != Kind.SUB) ti = activeSubTrack()
+        if (ti < 0) {
+            val nt = Track(Kind.SUB, "New subtitle", "SRT", -1)
+            nt.loaded = true
+            tracks = tracks + nt
+            timeline.tracks = tracks
+            ti = tracks.size - 1
+        }
+        val t = tracks[ti]
+        val start = posMs
+        val end = if (durationMs > 0) minOf(posMs + 2000L, durationMs) else posMs + 2000L
+        if (end - start < 300L) {
+            toast("এখানে সাবটাইটেল বসানোর জায়গা নেই")
+            return
+        }
+        pushUndo()
+        val cue = Cue(start, end, "")
+        t.cues.add(cue)
+        t.cues.sortBy { it.startMs }
+        val ci = t.cues.indexOf(cue)
+        overlayTrack = ti
+        timeline.select(ti, ci)
+        showCueToolbar(true)
+        openEdit(ti, ci, true)
+    }
+
+    // প্লেহেডের জায়গায় বাছা ব্লক দুই ভাগ। দুই লাইনের লেখা হলে প্রথম লাইন প্রথম ভাগে, বাকি দ্বিতীয় ভাগে।
+    private fun splitSelected() {
+        val sel = selectedCue()
+        if (sel == null) {
+            toast("আগে একটি ব্লক বাছুন")
+            return
+        }
+        val t = sel.first
+        val ci = sel.second
+        val c = t.cues[ci]
+        if (posMs <= c.startMs + 100L || posMs >= c.endMs - 100L) {
+            toast("প্লেহেডটি ব্লকের ভেতরে আনুন")
+            return
+        }
+        pushUndo()
+        val lines = c.text.split("\n")
+        val first: String
+        val second: String
+        if (lines.size >= 2) {
+            first = lines[0]
+            second = lines.drop(1).joinToString("\n")
+        } else {
+            first = c.text
+            second = c.text
+        }
+        val tail = Cue(posMs, c.endMs, second)
+        c.endMs = posMs
+        c.text = first
+        t.cues.add(ci + 1, tail)
+        timeline.select(timeline.selTrack, ci)
+        timeline.invalidate()
+        updateOverlay()
+    }
+
+    // বাছা ব্লক আর তার পরের ব্লক জোড়া
+    private fun joinSelected() {
+        val sel = selectedCue()
+        if (sel == null) {
+            toast("আগে একটি ব্লক বাছুন")
+            return
+        }
+        val t = sel.first
+        val ci = sel.second
+        val next = t.cues.getOrNull(ci + 1)
+        if (next == null) {
+            toast("এর পরে আর কোনো ব্লক নেই")
+            return
+        }
+        pushUndo()
+        val c = t.cues[ci]
+        c.endMs = maxOf(c.endMs, next.endMs)
+        c.text = c.text + "\n" + next.text
+        t.cues.removeAt(ci + 1)
+        timeline.select(timeline.selTrack, ci)
+        timeline.invalidate()
+        updateOverlay()
+    }
+
+    private fun deleteSelected() {
+        val sel = selectedCue()
+        if (sel == null) {
+            toast("আগে একটি ব্লক বাছুন")
+            return
+        }
+        pushUndo()
+        sel.first.cues.removeAt(sel.second)
+        timeline.clearSelection()
+        showCueToolbar(false)
+        timeline.invalidate()
+        updateOverlay()
+    }
+
+    // ---------- খুঁজুন ও বদলান ----------
+
+    private fun findDialog() {
+        if (videoUri == null) {
+            toast("আগে ভিডিও বাছুন")
+            return
+        }
+        val ti = activeSubTrack()
+        if (ti < 0 || tracks[ti].cues.isEmpty()) {
+            toast("খোঁজার মতো সাবটাইটেল ট্র্যাক নেই")
+            return
+        }
+        val t = tracks[ti]
+        val etFind = EditText(this).apply {
+            hint = "যা খুঁজবেন"
+            setText(lastFind)
+            setSingleLine(true)
+        }
+        val etRep = EditText(this).apply {
+            hint = "যা বসাবেন (ফাঁকা = মুছে ফেলা)"
+            setText(lastReplace)
+            setSingleLine(true)
+        }
+
+        fun query(): String {
+            lastFind = etFind.text.toString()
+            lastReplace = etRep.text.toString()
+            return lastFind
+        }
+
+        fun findNext(fromMs: Long, inclusive: Boolean): Boolean {
+            val q = query()
+            if (q.isEmpty()) {
+                toast("খোঁজার লেখা দিন")
+                return false
+            }
+            var idx = t.cues.indexOfFirst {
+                (if (inclusive) it.startMs >= fromMs else it.startMs > fromMs) &&
+                    it.text.contains(q, ignoreCase = true)
+            }
+            if (idx < 0) idx = t.cues.indexOfFirst { it.text.contains(q, ignoreCase = true) }
+            if (idx < 0) {
+                toast("পাওয়া যায়নি")
+                return false
+            }
+            val cue = t.cues[idx]
+            overlayTrack = ti
+            timeline.select(ti, idx)
+            showCueToolbar(true)
+            userSeek(cue.startMs + 1L)
+            timeline.setPos(cue.startMs + 1L)
+            return true
+        }
+
+        fun replaceOne() {
+            val q = query()
+            if (q.isEmpty()) {
+                toast("খোঁজার লেখা দিন")
+                return
+            }
+            val sel = selectedCue()
+            if (sel != null && sel.first === t && sel.first.cues[sel.second].text.contains(q, ignoreCase = true)) {
+                pushUndo()
+                val c = sel.first.cues[sel.second]
+                c.text = c.text.replace(q, lastReplace, ignoreCase = true)
+                timeline.invalidate()
+                updateOverlay()
+                findNext(c.startMs, false)
+            } else {
+                findNext(posMs, true)
+            }
+        }
+
+        fun replaceAll() {
+            val q = query()
+            if (q.isEmpty()) {
+                toast("খোঁজার লেখা দিন")
+                return
+            }
+            val n = t.cues.count { it.text.contains(q, ignoreCase = true) }
+            if (n == 0) {
+                toast("পাওয়া যায়নি")
+                return
+            }
+            pushUndo()
+            for (c in t.cues) {
+                if (c.text.contains(q, ignoreCase = true)) {
+                    c.text = c.text.replace(q, lastReplace, ignoreCase = true)
+                }
+            }
+            timeline.invalidate()
+            updateOverlay()
+            toast("$n টি লাইনে বদলেছে")
+        }
+
+        fun btn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(T.accent)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), T.accent)
+            }
+            setPadding(dp(6), dp(11), dp(6), dp(11))
+            setOnClickListener { onClick() }
+        }
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(btn("Find next") { findNext(posMs, false) }, lp(0, WRAP, 1f))
+        row.addView(btn("Replace") { replaceOne() }, lp(0, WRAP, 1f).apply { leftMargin = dp(8) })
+        row.addView(btn("Replace all") { replaceAll() }, lp(0, WRAP, 1f).apply { leftMargin = dp(8) })
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        box.addView(etFind, lp(MATCH, WRAP))
+        box.addView(etRep, lp(MATCH, WRAP))
+        box.addView(row, lp(MATCH, WRAP).apply { topMargin = dp(14) })
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("খুঁজুন ও বদলান: " + t.name)
+            .setView(box)
+            .setNegativeButton("Close", null)
+            .create()
+        dlg.setCanceledOnTouchOutside(false)
+        dlg.show()
+        dlg.window?.apply {
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.1f)
         }
     }
 
