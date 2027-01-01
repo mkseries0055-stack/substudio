@@ -99,23 +99,28 @@ object MediaProbe {
                         "audio" -> {
                             val n = audio.size + 1
                             val name = when {
-                                title.isNotEmpty() -> title
                                 langName.isNotEmpty() -> langName
+                                title.isNotEmpty() -> title
                                 else -> "Audio $n"
                             }
-                            audio.add(Track(Kind.AUDIO, name, codec.uppercase(), n - 1))
+                            val detail = codec.uppercase() +
+                                (if (title.isNotEmpty() && title != name) "  •  $title" else "")
+                            audio.add(Track(Kind.AUDIO, name, detail, n - 1, false, title))
                         }
                         "subtitle" -> {
                             val n = subs.size + 1
                             val name = when {
-                                title.isNotEmpty() -> title
                                 langName.isNotEmpty() -> langName
+                                title.isNotEmpty() -> title
                                 else -> "Subtitle $n"
                             }
+                            val detail = codecLabel(codec) +
+                                (if (title.isNotEmpty() && title != name) "  •  $title" else "")
                             subs.add(
                                 Track(
-                                    Kind.SUB, name, codecLabel(codec), n - 1,
-                                    bitmap = bitmapCodecs.contains(codec)
+                                    Kind.SUB, name, detail, n - 1,
+                                    bitmap = bitmapCodecs.contains(codec),
+                                    title = title
                                 )
                             )
                         }
