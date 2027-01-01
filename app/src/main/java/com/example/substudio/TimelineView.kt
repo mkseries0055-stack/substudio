@@ -37,6 +37,9 @@ class TimelineView(ctx: Context) : View(ctx) {
     var onSeek: ((Long) -> Unit)? = null
     var onSelect: ((Int, Int) -> Unit)? = null
     var onLabelTap: ((Int) -> Unit)? = null
+    var onEditBegin: (() -> Unit)? = null
+    var onEditEnd: (() -> Unit)? = null
+    var onCueDoubleTap: ((Int, Int) -> Unit)? = null
 
     var posMs = 0L
         private set
@@ -64,7 +67,11 @@ class TimelineView(ctx: Context) : View(ctx) {
 
     private val steps = longArrayOf(1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600)
 
-    private var dragMode = 0 // 0 = ঠিক হয়নি, 1 = আড়াআড়ি (সময়), 2 = ওপর-নিচ (ট্র্যাক)
+    // 0 = ঠিক হয়নি, 1 = আড়াআড়ি (সময়), 2 = ওপর-নিচ (ট্র্যাক),
+    // 3 = ব্লকের শুরু টানা, 4 = ব্লকের শেষ টানা, 5 = ব্লক সরানো
+    private var dragMode = 0
+    private var pendingEdit = 0
+    private var editing = false
 
     private val scaler = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
@@ -77,28 +84,48 @@ class TimelineView(ctx: Context) : View(ctx) {
     private val gestures = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
             dragMode = 0
+            editing = false
+            pendingEdit = hitSelected(e.x, e.y)
             return true
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (dragMode == 0) dragMode = if (abs(dx) >= abs(dy)) 1 else 2
-            if (dragMode == 1) {
-                val d = (dx / pxPerSec * 1000f).toLong()
-                val np = (posMs + d).coerceIn(0L, max(durationMs, 0L))
-                if (np != posMs) {
-                    posMs = np
-                    onSeek?.invoke(np)
+            if (dragMode == 0) {
+                dragMode = if (pendingEdit != 0) pendingEdit else if (abs(dx) >= abs(dy)) 1 else 2
+            }
+            when (dragMode) {
+                1 -> {
+                    val d = (dx / pxPerSec * 1000f).toLong()
+                    val np = (posMs + d).coerceIn(0L, max(durationMs, 0L))
+                    if (np != posMs) {
+                        posMs = np
+                        onSeek?.invoke(np)
+                        invalidate()
+                    }
+                }
+                2 -> {
+                    vOffset = (vOffset + dy).coerceIn(0f, maxV())
                     invalidate()
                 }
-            } else {
-                vOffset = (vOffset + dy).coerceIn(0f, maxV())
-                invalidate()
+                else -> editDrag(e2.x, dx)
             }
             return true
         }
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             tap(e.x, e.y)
+            return true
+        }
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val hit = hitCue(e.x, e.y)
+            if (hit != null) {
+                selTrack = hit.first
+                selCue = hit.second
+                onSelect?.invoke(hit.first, hit.second)
+                onCueDoubleTap?.invoke(hit.first, hit.second)
+                invalidate()
+            }
             return true
         }
     })
@@ -174,7 +201,7 @@ class TimelineView(ctx: Context) : View(ctx) {
             pText.color = Color.WHITE
             pText.textSize = 12 * sp
             pText.typeface = Typeface.DEFAULT_BOLD
-            c.drawText(t.name, max(l, labelLeft + labelW) + 10 * dn, y + rowH / 2f + 4 * sp, pText)
+            c.drawText(t.title.ifEmpty { t.name }, max(l, labelLeft + labelW) + 10 * dn, y + rowH / 2f + 4 * sp, pText)
             c.restore()
             return
         }
@@ -295,6 +322,82 @@ class TimelineView(ctx: Context) : View(ctx) {
         c.drawText(tot, 8 * dn + wCur, rulerH * 0.62f, pText)
     }
 
+    // কোন ট্র্যাকের কোন ব্লকে আঙুল পড়েছে (না পড়লে null)
+    private fun hitCue(x: Float, y: Float): Pair<Int, Int>? {
+        if (y < rulerH || x < labelLeft + labelW) return null
+        val cx = width / 2f
+        for (i in tracks.indices) {
+            val top = rowTop(i)
+            if (y < top || y > top + rowH) continue
+            val t = tracks[i]
+            if (t.kind != Kind.SUB || !t.loaded) return null
+            for ((j, cue) in t.cues.withIndex()) {
+                val l = xOf(cue.startMs, cx)
+                var r = xOf(cue.endMs, cx)
+                if (r - l < 12 * dn) r = l + 12 * dn
+                if (x >= l && x <= r) return Pair(i, j)
+            }
+            return null
+        }
+        return null
+    }
+
+    // বাছা ব্লকের কোন অংশে আঙুল: 3 = শুরুর ধার, 4 = শেষের ধার, 5 = ভেতর, 0 = কোনোটিই না
+    private fun hitSelected(x: Float, y: Float): Int {
+        if (selTrack < 0 || selCue < 0) return 0
+        val t = tracks.getOrNull(selTrack) ?: return 0
+        val cue = t.cues.getOrNull(selCue) ?: return 0
+        val top = rowTop(selTrack)
+        if (y < rulerH || y < top || y > top + rowH) return 0
+        val cx = width / 2f
+        val l = xOf(cue.startMs, cx)
+        val r = max(xOf(cue.endMs, cx), l + 4 * dn)
+        if (x < l - 8 * dn || x > r + 8 * dn) return 0
+        val zone = min(24 * dn, (r - l) / 3f)
+        return when {
+            x <= l + zone -> 3
+            x >= r - zone -> 4
+            else -> 5
+        }
+    }
+
+    // বাছা ব্লকের ধার টানা বা পুরো ব্লক সরানো
+    private fun editDrag(x: Float, dx: Float) {
+        val t = tracks.getOrNull(selTrack) ?: return
+        val cue = t.cues.getOrNull(selCue) ?: return
+        if (!editing) {
+            editing = true
+            onEditBegin?.invoke()
+        }
+        val cx = width / 2f
+        val msAtX = (posMs + (x - cx) / pxPerSec * 1000f).toLong()
+        val dur = max(durationMs, 0L)
+        when (dragMode) {
+            3 -> cue.startMs = msAtX.coerceIn(0L, max(0L, cue.endMs - 200L))
+            4 -> {
+                val maxEnd = if (dur > 0) max(dur, cue.startMs + 200L) else Long.MAX_VALUE
+                cue.endMs = msAtX.coerceIn(cue.startMs + 200L, maxEnd)
+            }
+            5 -> {
+                val d = (-dx / pxPerSec * 1000f).toLong()
+                var ns = cue.startMs + d
+                var ne = cue.endMs + d
+                if (ns < 0L) {
+                    ne -= ns
+                    ns = 0L
+                }
+                if (dur > 0 && ne > dur) {
+                    ns -= (ne - dur)
+                    ne = dur
+                    if (ns < 0L) ns = 0L
+                }
+                cue.startMs = ns
+                cue.endMs = ne
+            }
+        }
+        invalidate()
+    }
+
     private fun tap(x: Float, y: Float) {
         if (y < rulerH) {
             if (durationMs > 0) {
@@ -306,38 +409,32 @@ class TimelineView(ctx: Context) : View(ctx) {
             }
             return
         }
-        for (i in tracks.indices) {
-            val top = rowTop(i)
-            if (y < top || y > top + rowH) continue
-            if (x < labelLeft + labelW) {
-                onLabelTap?.invoke(i)
-                return
-            }
-            val t = tracks[i]
-            if (t.kind == Kind.SUB && t.loaded) {
-                val cx = width / 2f
-                var hit = -1
-                for ((j, cue) in t.cues.withIndex()) {
-                    val l = xOf(cue.startMs, cx)
-                    var r = xOf(cue.endMs, cx)
-                    if (r - l < 12 * dn) r = l + 12 * dn
-                    if (x >= l && x <= r) {
-                        hit = j
-                        break
-                    }
-                }
-                if (hit >= 0) {
-                    selTrack = i
-                    selCue = hit
-                    onSelect?.invoke(i, hit)
-                    invalidate()
+        if (x < labelLeft + labelW) {
+            for (i in tracks.indices) {
+                val top = rowTop(i)
+                if (y >= top && y <= top + rowH) {
+                    onLabelTap?.invoke(i)
                     return
                 }
             }
-            break
+        }
+        val hit = hitCue(x, y)
+        if (hit != null) {
+            selTrack = hit.first
+            selCue = hit.second
+            onSelect?.invoke(hit.first, hit.second)
+            invalidate()
+            return
         }
         clearSelection()
         onSelect?.invoke(-1, -1)
+    }
+
+    // বাইরে থেকে ব্লক বাছা (যেমন খোঁজার পর)
+    fun select(ti: Int, ci: Int) {
+        selTrack = ti
+        selCue = ci
+        invalidate()
     }
 
     fun clearSelection() {
@@ -350,6 +447,12 @@ class TimelineView(ctx: Context) : View(ctx) {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) parent?.requestDisallowInterceptTouchEvent(true)
         scaler.onTouchEvent(e)
         if (!scaler.isInProgress) gestures.onTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (editing) {
+                editing = false
+                onEditEnd?.invoke()
+            }
+        }
         return true
     }
 }
